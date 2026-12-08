@@ -10,8 +10,6 @@ const { createRequire } = require('node:module');
 const {
   applyReadySyncPatch,
   isApplied,
-  EDITS,
-  LEGACY_EDITS,
   FLAG_INIT_FIND,
   FLAG_INIT_REPLACE,
   ATTACH_MARK_FIND,
@@ -23,9 +21,8 @@ const {
 /**
  * Same contract as the sibling patcher specs: the patcher rewrites a file this repository does not
  * own, so it must fire only on the exact shape it was written for, refuse loudly on anything else,
- * and never leave a half-patched tree. The edits reference one another (the adapter reads the flag
- * the constructor initialises, the attach path sets and a new page resets, and the diagnostics the
- * attach records step by step), so they apply as one group.
+ * and never leave a half-patched tree. The three edits reference one another (the adapter reads
+ * the flag the constructor initialises, the attach path sets and a new page resets).
  */
 
 function fakeWwjs(clientSource) {
@@ -35,52 +32,26 @@ function fakeWwjs(clientSource) {
   return { dir, clientFile: path.join(dir, 'src', 'Client.js') };
 }
 
-// Every anchor as upstream spells it, in file order; `swap` replaces one find with other text.
-const withSnippets = (swap = {}) =>
-  `class Client {\n${EDITS.map(edit => (edit.find in swap ? swap[edit.find] : edit.find)).join('\n')}\n}\n`;
+// The branch of the post-auth callback that runs for a page without the helpers, as upstream spells it.
+const INJECTED_BRANCH = '                    if (!injected) {';
 
-const PRISTINE = withSnippets();
-// The tree the previous release of this patcher left: its three edits on a pristine file.
-const LEGACY_PATCHED = LEGACY_EDITS.reduce((source, edit) => source.replace(edit.find, edit.replace), PRISTINE);
-// The branch opens with the one-attach-per-page claim and then resets the marker, comment lines allowed in between.
-// A callback the claim turns away must return before the reset, or it would undo a completed attach's marker.
-const CLAIM_THEN_RESET = new RegExp(
-  [
-    /if \(!injected\) \{\s*(?:\/\/[^\n]*\n\s*)*/,
-    /const attachGeneration = this\.injectGeneration;\s*/,
-    /if \(this\.attachClaimed === attachGeneration\) return;\s*/,
-    /this\.attachClaimed = attachGeneration;\s*(?:\/\/[^\n]*\n\s*)*/,
-    /this\.eventsAttached = false;/,
-  ]
-    .map(part => part.source)
-    .join(''),
-);
+const withSnippets = (flagInit, attachMark, injectedBranch = INJECTED_BRANCH) =>
+  `class Client {\n    constructor() {\n${flagInit}\n    }\n    async inject() {\n${injectedBranch}\n${attachMark}\n    }\n}\n`;
 
-test('applies every edit to a pristine upstream tree', () => {
+const PRISTINE = withSnippets(FLAG_INIT_FIND, ATTACH_MARK_FIND);
+// The marker reset as the first statement of the branch, comment lines allowed in between.
+const RESET_FIRST = /if \(!injected\) \{\s*(?:\/\/[^\n]*\n\s*)*this\.eventsAttached = false;/;
+
+test('applies all three edits to a pristine upstream tree', () => {
   const { dir, clientFile } = fakeWwjs(PRISTINE);
 
   const result = applyReadySyncPatch(dir);
 
   assert.equal(result.skipped, false);
   const patched = fs.readFileSync(clientFile, 'utf8');
-  for (const { replace } of EDITS) {
-    assert.ok(patched.includes(replace));
+  for (const replacement of [FLAG_INIT_REPLACE, ATTACH_MARK_REPLACE, PAGE_RESET_REPLACE]) {
+    assert.ok(patched.includes(replacement));
   }
-});
-
-test('upgrades a tree the previous three-edit release patched, instead of refusing it', () => {
-  const { dir, clientFile } = fakeWwjs(LEGACY_PATCHED);
-  assert.equal(isApplied(dir), false, 'the previous release lacks the diagnostics and the single-flight guard');
-
-  const result = applyReadySyncPatch(dir);
-
-  assert.equal(result.skipped, false);
-  assert.match(result.note, /upgraded/);
-  assert.equal(isApplied(dir), true);
-  // Byte for byte what a pristine tree patches to: nothing of the previous form is left behind.
-  const pristine = fakeWwjs(PRISTINE);
-  applyReadySyncPatch(pristine.dir);
-  assert.equal(fs.readFileSync(clientFile, 'utf8'), fs.readFileSync(pristine.clientFile, 'utf8'));
 });
 
 test('isApplied is false on a pristine tree and true once the patch has run', () => {
@@ -104,7 +75,7 @@ test('is idempotent: a second run is a no-op, not a double patch', () => {
 });
 
 test('refuses an upstream shape it does not recognise and leaves the file untouched', () => {
-  const { dir, clientFile } = fakeWwjs(withSnippets({ [ATTACH_MARK_FIND]: '        somethingElse();' }));
+  const { dir, clientFile } = fakeWwjs(withSnippets(FLAG_INIT_FIND, '        somethingElse();'));
   const before = fs.readFileSync(clientFile, 'utf8');
 
   assert.throws(() => applyReadySyncPatch(dir), /unsupported Client\.js shape/);
@@ -112,7 +83,7 @@ test('refuses an upstream shape it does not recognise and leaves the file untouc
 });
 
 test('refuses a tree containing both the unpatched and the patched form', () => {
-  const { dir, clientFile } = fakeWwjs(withSnippets({ [FLAG_INIT_FIND]: `${FLAG_INIT_FIND}\n${FLAG_INIT_REPLACE}` }));
+  const { dir, clientFile } = fakeWwjs(withSnippets(`${FLAG_INIT_FIND}\n${FLAG_INIT_REPLACE}`, ATTACH_MARK_FIND));
   const before = fs.readFileSync(clientFile, 'utf8');
 
   assert.throws(() => applyReadySyncPatch(dir), /unsupported Client\.js shape/);
@@ -158,21 +129,18 @@ test('replacements carry the contract the adapter relies on', () => {
     'flag flips true only after the attach resolves',
   );
   assert.ok(
-    PAGE_RESET_REPLACE.startsWith(PAGE_RESET_FIND),
-    'the reset sits in the branch a page without the helpers runs',
+    PAGE_RESET_REPLACE.startsWith(PAGE_RESET_FIND) && PAGE_RESET_REPLACE.endsWith('this.eventsAttached = false;'),
+    'flag resets as the first statement of the branch a page without the helpers runs',
   );
-  assert.match(PAGE_RESET_REPLACE, CLAIM_THEN_RESET, 'a callback the claim turns away never touches the flag');
-  // A failed step is rethrown, so the library's own handling of a failed attach is unchanged.
-  assert.match(ATTACH_MARK_REPLACE, /catch \(err\) \{[\s\S]*throw err;/);
 });
 
-test('resets the marker right after the claim, before anything of the attach runs', () => {
+test('resets the marker as the first statement of the branch a page without the helpers runs', () => {
   const { dir, clientFile } = fakeWwjs(PRISTINE);
 
   applyReadySyncPatch(dir);
 
   const patched = fs.readFileSync(clientFile, 'utf8');
-  assert.match(patched, CLAIM_THEN_RESET);
+  assert.match(patched, RESET_FIRST);
   assert.ok(
     patched.indexOf('this.eventsAttached = false;', patched.indexOf('async inject()')) <
       patched.indexOf('await this.attachEventListeners();'),
@@ -180,7 +148,7 @@ test('resets the marker right after the claim, before anything of the attach run
 });
 
 test('refuses a tree that carries the reset without the edits it belongs to, and leaves the file untouched', () => {
-  const { dir, clientFile } = fakeWwjs(withSnippets({ [PAGE_RESET_FIND]: PAGE_RESET_REPLACE }));
+  const { dir, clientFile } = fakeWwjs(withSnippets(FLAG_INIT_FIND, ATTACH_MARK_FIND, PAGE_RESET_REPLACE));
   const before = fs.readFileSync(clientFile, 'utf8');
 
   assert.throws(() => applyReadySyncPatch(dir), /unsupported Client\.js shape/);
@@ -188,9 +156,7 @@ test('refuses a tree that carries the reset without the edits it belongs to, and
 });
 
 test('refuses a tree whose branch no longer has the shape the reset anchors on', () => {
-  const { dir, clientFile } = fakeWwjs(
-    withSnippets({ [PAGE_RESET_FIND]: '                    if (injected === false) {' }),
-  );
+  const { dir, clientFile } = fakeWwjs(withSnippets(FLAG_INIT_FIND, ATTACH_MARK_FIND, '                    if (injected === false) {'));
   const before = fs.readFileSync(clientFile, 'utf8');
 
   assert.throws(() => applyReadySyncPatch(dir), /unsupported Client\.js shape/);
@@ -293,81 +259,6 @@ test('the marker follows the page now loaded: a failed re-attach leaves it false
   await client.inject();
   await postAuth();
   assert.equal(client.eventsAttached, true);
-});
-
-// Two post-auth callbacks for one page (the hasSynced level check and its edge listener can both fire) used to run
-// two attaches at once, exposing every bridge function twice. The second now leaves the page to the running attach,
-// which emits `ready` itself when it resolves.
-test('runs one attach per page when the post-auth callback fires twice before the first attach finishes', async () => {
-  const library = loadPatchedLibrary();
-  const page = scriptedPage(library);
-  const client = new library.Client();
-  client.pupPage = page;
-  client.setDeviceName = async () => undefined;
-  client.getWWebVersion = async () => '2.3000.0';
-  let attaches = 0;
-  let finishAttach;
-  client.attachEventListeners = () => {
-    attaches++;
-    return new Promise(resolve => {
-      finishAttach = resolve;
-    });
-  };
-  let readies = 0;
-  client.on('ready', () => readies++);
-  await client.inject();
-  const postAuth = () => page.exposed.get('onAppStateHasSyncedEvent')();
-
-  const first = postAuth();
-  const second = postAuth();
-  await second;
-  for (let turn = 0; !finishAttach && turn < 50; turn++) await new Promise(resolve => setImmediate(resolve));
-  assert.ok(finishAttach, 'the first callback reached the attach');
-  finishAttach();
-  await first;
-
-  assert.equal(attaches, 1);
-  assert.equal(readies, 1);
-  assert.equal(client.eventsAttached, true);
-
-  // A callback for the same page whose helpers check was answered before the attach installed them arrives late.
-  page.state.helpers = false;
-  await postAuth();
-  assert.equal(attaches, 1, 'the page keeps its one attach');
-  assert.equal(client.eventsAttached, true, 'a turned-away callback leaves the completed marker alone');
-});
-
-// The library swallows a failed attach inside the exposed-function binding, so this record is the only evidence of
-// which step failed. It carries the step, the error's name and message, timing and the build: nothing private.
-test('records the attach step that failed, and a completed attach, on the client', async () => {
-  const library = loadPatchedLibrary();
-  const page = scriptedPage(library);
-  const client = new library.Client();
-  client.pupPage = page;
-  client.setDeviceName = async () => undefined;
-  client.getWWebVersion = async () => '2.3000.0';
-  let attachFails = true;
-  client.attachEventListeners = async () => {
-    if (attachFails) throw new TypeError('Cannot read properties of undefined');
-  };
-  await client.inject();
-  const postAuth = () => page.exposed.get('onAppStateHasSyncedEvent')();
-
-  await assert.rejects(postAuth(), /Cannot read properties of undefined/);
-  const failed = client.attachDiagnostics;
-  assert.equal(failed.stage, 'attach_listeners');
-  assert.deepEqual(failed.error, { name: 'TypeError', message: 'Cannot read properties of undefined' });
-  assert.equal(failed.webVersion, '2.3000.0');
-  assert.ok(failed.finishedAt >= failed.startedAt);
-
-  page.state.helpers = false;
-  attachFails = false;
-  await client.inject();
-  await postAuth();
-  const attached = client.attachDiagnostics;
-  assert.equal(attached.stage, 'attached');
-  assert.equal(attached.error, null);
-  assert.ok(attached.generation > failed.generation, 'each page load is its own attach');
 });
 
 test('applies to a copy of the installed whatsapp-web.js, or finds it applied there already', () => {

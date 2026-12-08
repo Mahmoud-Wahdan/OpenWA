@@ -2,7 +2,6 @@ import { type Client, WAState } from 'whatsapp-web.js';
 import { type EngineEventCallbacks, EngineStatus } from '../interfaces/whatsapp-engine.interface';
 import { type createLogger } from '../../common/services/logger.service';
 import { type WhatsAppWebJsConfig } from './whatsapp-web-js.adapter';
-import { EVENT_BRIDGE_DEAD_REASON } from '../terminal-engine-failure';
 
 /**
  * Readiness reconciliation extracted from WhatsAppWebJsAdapter: the post-authentication window that
@@ -32,42 +31,6 @@ export interface WwebjsReadyReconcileHost {
   wasFreshPairing(): boolean;
   /** The deadline's fresh-pairing branch: clear the broken auth and let the lifecycle re-pair. */
   recoverFromStuckAuth(): Promise<void>;
-}
-
-/**
- * What the patched whatsapp-web.js client records about its latest attach (scripts/patch-wwebjs-ready-sync.js): the
- * step it reached, timing, the page's build and, for a step that threw, the error's name and message. The library
- * swallows that error, so this is the only diagnosis of a dead bridge. Absent on a tree without the patch.
- */
-interface AttachDiagnostics {
-  generation?: number;
-  webVersion?: string;
-  stage?: string;
-  startedAt?: number;
-  finishedAt?: number | null;
-  error?: { name?: string; message?: string } | null;
-}
-
-/** The attach record as log fields, and as the sentence the disconnect reason (and so `lastError`) carries. */
-function describeAttach(client: (Client & { attachDiagnostics?: AttachDiagnostics }) | null): {
-  fields: Record<string, unknown>;
-  note: string;
-} {
-  const attach = client?.attachDiagnostics;
-  if (!attach?.stage) return { fields: {}, note: ' within the readiness deadline.' };
-  const error = attach.error ? `${attach.error.name}: ${attach.error.message}` : undefined;
-  return {
-    fields: {
-      attachStage: attach.stage,
-      attachError: error,
-      attachDurationMs: attach.startedAt ? (attach.finishedAt ?? Date.now()) - attach.startedAt : undefined,
-      attachGeneration: attach.generation,
-      webVersion: attach.webVersion,
-    },
-    note: error
-      ? ` (failed at ${attach.stage}: ${error}).`
-      : ` (the attach was still at ${attach.stage} when the readiness deadline passed).`,
-  };
 }
 
 const READY_RECONCILE_INTERVAL_MS = 2000;
@@ -112,35 +75,28 @@ export class WwebjsReadyReconcile {
         // A CONNECTED page whose event bridge never attached (even after the one-shot reload) is a
         // different animal from a stuck-after-QR session: the link and the credentials are fine,
         // only this browser instance is broken. Wiping the only copy of the credentials would trade
-        // a relaunch-fixable fault for a forced re-pair, and failing terminally would leave the session
-        // down until an operator restarts it. Report a disconnect instead, as a dead browser does: the
-        // service-level reconnect relaunches it with the saved session, under its own backoff and limit.
+        // a restart-fixable fault for a forced re-pair — fail loudly and keep the auth instead.
         // A reload attempt counts as proof of CONNECTED: it only follows a CONNECTED probe, and the
         // page it reboots can report OPENING on every probe until the deadline.
-        const client = this.host.getClient();
         const bridgeDead =
           (this.lastProbeStateConnected || this.readyReconcileReloadAttempted) &&
-          (client as Client & { eventsAttached?: boolean })?.eventsAttached === false;
+          (this.host.getClient() as Client & { eventsAttached?: boolean })?.eventsAttached === false;
         if (bridgeDead) {
-          const attach = describeAttach(client);
           this.host.logger.error(
             'WhatsApp Web stayed connected but its event bridge never attached within the readiness ' +
-              'deadline — inbound messages would be silently lost, so the browser is relaunched through ' +
-              'the session reconnect. The saved credentials were kept.',
+              'deadline — inbound messages would be silently lost, so the session is marked failed. ' +
+              'The saved credentials were kept; restart the session to relaunch the browser.',
             undefined,
-            {
-              sessionId: this.host.config.sessionId,
-              action: 'ready_reconcile_bridge_dead',
-              ...attach.fields,
-              navigationCount: this.host.stampedNavigations(),
-              reloadAttempted: this.readyReconcileReloadAttempted,
-            },
+            { sessionId: this.host.config.sessionId, action: 'ready_reconcile_bridge_dead' },
           );
           this.clearReadyReconcile();
-          this.host.setStatus(EngineStatus.DISCONNECTED);
+          this.host.setStatus(EngineStatus.FAILED);
           this.host
             .getCallbacks()
-            .onDisconnected?.(`${EVENT_BRIDGE_DEAD_REASON}${attach.note} The saved session was kept.`);
+            .onError?.(
+              'WhatsApp Web is connected but its event bridge never attached, so inbound messages would be ' +
+                'lost. The saved session was kept — restart the session to relaunch the browser.',
+            );
           return;
         }
         // A session restored from saved credentials never showed a QR, so nothing says those

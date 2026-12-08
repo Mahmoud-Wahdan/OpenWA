@@ -27,7 +27,6 @@ import {
   type WwebjsLifecycle,
 } from './wwebjs-lifecycle';
 import { READY_RECONCILE_TIMEOUT_MS, READY_RECONCILE_BRIDGE_RELOAD_GRACE_MS } from './wwebjs-reconcile';
-import { EVENT_BRIDGE_DEAD_REASON } from '../terminal-engine-failure';
 import { DEFAULT_PUPPETEER_ARGS, PINNED_BROWSER_LOCALE } from '../../config/configuration';
 import { type WwebjsCalls } from './wwebjs-calls';
 import * as patchStatus from './engine-patch-status';
@@ -2855,11 +2854,7 @@ describe('WhatsAppWebJsAdapter ready reconciliation (#251/#273)', () => {
     expect(onReady).toHaveBeenCalledTimes(1);
   });
 
-  // The link itself is healthy and only this browser instance is broken: wiping the only copy of the credentials
-  // would trade a relaunch-fixable fault for a forced re-pair, and failing terminally would leave the session down
-  // until an operator restarts it. Reported as a disconnect, the service-level reconnect relaunches the browser with
-  // the saved session under its own backoff and attempt limit.
-  it('a deadline hit while connected-but-bridge-dead reports a disconnect WITHOUT clearing the credentials', async () => {
+  it('a deadline hit while connected-but-bridge-dead fails WITHOUT clearing the credentials', async () => {
     jest.useFakeTimers();
 
     const adapter = newAdapter();
@@ -2868,68 +2863,20 @@ describe('WhatsAppWebJsAdapter ready reconciliation (#251/#273)', () => {
       pupPage: { evaluate: jest.fn().mockResolvedValue(true), reload: jest.fn().mockResolvedValue(undefined) },
     });
     const onError = jest.fn();
-    const onDisconnected = jest.fn();
-    (adapter as unknown as { callbacks: unknown }).callbacks = { onReady, onStateChanged, onError, onDisconnected };
+    (adapter as unknown as { callbacks: unknown }).callbacks = { onReady, onStateChanged, onError };
     const clearLocalAuth = jest.fn();
     (adapter as unknown as { clearLocalAuth: unknown }).clearLocalAuth = clearLocalAuth;
 
     client.emit('authenticated');
     await jest.advanceTimersByTimeAsync(91_000);
 
-    expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
+    // The link itself is healthy — wiping the only copy of the credentials would trade a
+    // restart-fixable fault for a forced re-pair. FAILED with the reason, auth left alone.
+    expect(adapter.getStatus()).toBe(EngineStatus.FAILED);
     expect(clearLocalAuth).not.toHaveBeenCalled();
-    expect(onDisconnected).toHaveBeenCalledTimes(1);
-    expect(onDisconnected).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`^${EVENT_BRIDGE_DEAD_REASON}`)));
-    expect(onError).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining('event bridge'));
     expect(onReady).not.toHaveBeenCalled();
     expect(jest.getTimerCount()).toBe(0);
-  });
-
-  // The library swallows whatever the attach threw, so the patched client's record of the step that failed is the
-  // only diagnosis there is. It reaches the reason (and with it `lastError`) and the log; nothing private does.
-  it('names the attach step that failed, its error and its build in the bridge-dead report', async () => {
-    jest.useFakeTimers();
-
-    const adapter = newAdapter();
-    const { client, onReady, onStateChanged } = attachFakeClient(adapter, {
-      eventsAttached: false,
-      pupPage: { evaluate: jest.fn().mockResolvedValue(true), reload: jest.fn().mockResolvedValue(undefined) },
-    });
-    Object.assign(client, {
-      attachDiagnostics: {
-        generation: 2,
-        webVersion: '2.3000.1012345',
-        stage: 'wait_helpers',
-        startedAt: 1_000,
-        finishedAt: 31_000,
-        error: { name: 'string', message: 'ready timeout' },
-      },
-    });
-    const onDisconnected = jest.fn();
-    (adapter as unknown as { callbacks: unknown }).callbacks = { onReady, onStateChanged, onDisconnected };
-    const logger = (adapter as unknown as { logger: { error: (...args: unknown[]) => void } }).logger;
-    const logError = jest.spyOn(logger, 'error').mockImplementation(() => undefined);
-
-    client.emit('authenticated');
-    await jest.advanceTimersByTimeAsync(91_000);
-
-    const [reason] = onDisconnected.mock.calls[0] as [string];
-    expect(reason).toContain('wait_helpers');
-    expect(reason).toContain('ready timeout');
-    expect(logError).toHaveBeenCalledWith(
-      expect.stringContaining('event bridge never attached'),
-      undefined,
-      expect.objectContaining({
-        action: 'ready_reconcile_bridge_dead',
-        attachStage: 'wait_helpers',
-        attachError: 'string: ready timeout',
-        attachDurationMs: 30_000,
-        attachGeneration: 2,
-        webVersion: '2.3000.1012345',
-        reloadAttempted: true,
-      }),
-    );
-    logError.mockRestore();
   });
 
   // The reload only follows a probe that saw CONNECTED, but the page it reboots reports OPENING
@@ -2949,8 +2896,7 @@ describe('WhatsAppWebJsAdapter ready reconciliation (#251/#273)', () => {
       pupPage: { evaluate: jest.fn().mockResolvedValue(true), reload },
     });
     const onError = jest.fn();
-    const onDisconnected = jest.fn();
-    (adapter as unknown as { callbacks: unknown }).callbacks = { onReady, onStateChanged, onError, onDisconnected };
+    (adapter as unknown as { callbacks: unknown }).callbacks = { onReady, onStateChanged, onError };
     // The deadline's non-bridge branch: it deletes the LocalAuth profile and forces a re-pair.
     const recoverFromStuckAuth = jest.fn().mockResolvedValue(undefined);
     (adapter as unknown as { recoverFromStuckAuth: unknown }).recoverFromStuckAuth = recoverFromStuckAuth;
@@ -2960,9 +2906,8 @@ describe('WhatsAppWebJsAdapter ready reconciliation (#251/#273)', () => {
 
     expect(reload).toHaveBeenCalledTimes(1);
     expect(recoverFromStuckAuth).not.toHaveBeenCalled();
-    expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
-    expect(onDisconnected).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`^${EVENT_BRIDGE_DEAD_REASON}`)));
-    expect(onError).not.toHaveBeenCalled();
+    expect(adapter.getStatus()).toBe(EngineStatus.FAILED);
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining('event bridge'));
   });
 
   it('ignores a premature ready emitted before the bridge attached, then promotes on the real one', () => {

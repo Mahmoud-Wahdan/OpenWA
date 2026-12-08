@@ -11,13 +11,6 @@ export const CONNECTION_REPLACED_REASON = 'Connection replaced by another instan
 export const ACCOUNT_REJECTED_REASON = 'Account rejected by WhatsApp (403)';
 export const LOGOUT_CLEANUP_FAILED_REASON = 'Logged out by WhatsApp, but the local credential cleanup failed';
 
-/**
- * Deliberately NOT terminal: the disconnect reason whatsapp-web.js reports for a page that stayed CONNECTED while its
- * event bridge never attached. The link and the saved credentials are fine and only that browser is broken, so the
- * service-level reconnect relaunches it with the saved session, under its own backoff and attempt limit.
- */
-export const EVENT_BRIDGE_DEAD_REASON = 'WhatsApp Web connected but its event bridge never attached';
-
 const TERMINAL_PREFIXES = [
   AUTH_FAILURE_REASON,
   CONNECTION_REPLACED_REASON,
