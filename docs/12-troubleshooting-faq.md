@@ -486,9 +486,15 @@ Whether the service worker answers can differ from one page load to the next, so
 load the pin. When you report a problem with the session, include both builds.
 
 If the session is still `authenticating` 90 s after the link, OpenWA stops waiting. If WhatsApp Web
-reports the session connected but its event bridge never attached, the session is marked `failed` with
-the credentials kept (action `ready_reconcile_bridge_dead`), whether it was linked in that start or
-restored: restart it to relaunch the browser. Otherwise, a session linked by a QR or pairing code in
+reports the session connected but its event bridge never attached, the credentials are kept and the
+session is reported `disconnected` (action `ready_reconcile_bridge_dead`), whether it was linked in that
+start or restored: the session reconnect relaunches the browser with the saved session, with the same
+backoff and `maxReconnectAttempts` limit as any other dropped connection, and the session ends `failed`
+only when that limit is spent. The log line names the attach step that failed (`attachStage`: `load_utils`,
+`wait_helpers`, `client_info` or `attach_listeners`), its error (`attachError`), how long it ran
+(`attachDurationMs`), the page load (`attachGeneration`) and the WhatsApp Web build (`webVersion`); the
+same step and error are in the disconnect reason and in `lastError` once the session fails. A stop
+cancels the pending relaunch. Otherwise, a session linked by a QR or pairing code in
 that start has its saved credentials cleared once and comes back with a fresh QR. A session restored
 from saved credentials is marked `failed` with the credentials kept (action
 `ready_reconcile_timeout_restored`): restart it; to pair again, delete it (which clears the saved

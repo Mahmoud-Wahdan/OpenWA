@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- whatsapp-web.js: a session whose page stayed connected while its event bridge never attached is relaunched by the session reconnect with its saved credentials, under the reconnect's backoff and attempt limit, instead of landing `failed` until restarted by hand. The report names the attach step that failed and its error.
+- whatsapp-web.js: `scripts/patch-wwebjs-ready-sync.js` runs one event-bridge attach per page load, so a second post-auth callback no longer attaches every listener twice, and records the step an attach reached for the report above. A tree the previous patch release patched is upgraded in place.
 - Baileys: an RSVP from the event's own poster, the account's answer from its phone included, is reported as `event.response`; it was dropped in a 1:1 chat, and in a group when the RSVP did not name its poster.
 
 ### Security

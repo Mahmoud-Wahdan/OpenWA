@@ -26,6 +26,7 @@ import {
 } from '../../engine/interfaces/whatsapp-engine.interface';
 import { type createLogger } from '../../common/services/logger.service';
 import { userPart } from '../../engine/identity/wa-id';
+import { EVENT_BRIDGE_DEAD_REASON } from '../../engine/terminal-engine-failure';
 import { SessionEngineLeafEvents } from './session-engine-leaf-events';
 
 /** The lastError an engine-internal reconnect episode records; onQRCode clears only this one. */
@@ -538,6 +539,9 @@ export class SessionEngineEventWiring {
         // (and `session`) snapshots can be stale by the time a disconnect lands, so the handler
         // re-reads the row itself and fences every side effect on `engine` still being the live
         // owner. The captured engine is the exact generation token (no numeric counter).
+        // A dead event bridge names the attach step that failed, and nothing else records it: keep it as the session's
+        // lastError while the reconnect relaunches the browser, so an exhausted episode reports it as the cause.
+        if (reason.startsWith(EVENT_BRIDGE_DEAD_REASON)) host.sessionErrors.set(id, reason);
         void host.handleEngineDisconnected(id, engine, reason);
       },
       onStateChanged: (engineState: EngineStatus): void => {

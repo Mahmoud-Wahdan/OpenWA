@@ -12,7 +12,7 @@
  * listener attached, because only the edge was subscribed. 1.34.8 fires it once on the level as
  * well, so this patcher no longer carries that repair.)
  *
- * Three transforms, one group (all-or-nothing):
+ * One group of transforms (all-or-nothing):
  *  - initialize `eventsAttached = false` on the client, so the flag's absence (an unpatched tree)
  *    is distinguishable from "attach has not completed";
  *  - set `eventsAttached = true` only AFTER attachEventListeners resolves, giving the adapter a
@@ -21,11 +21,19 @@
  *  - reset `eventsAttached = false` when the callback starts attaching for a page that does not
  *    have the helpers yet. The library re-runs inject() on every main-frame navigation and the new
  *    page walks the whole pipeline again, so without the reset a re-attach that fails would leave
- *    the previous page's `true` and the marker would vouch for a bridge the page does not have.
+ *    the previous page's `true` and the marker would vouch for a bridge the page does not have;
+ *  - number each inject() (`injectGeneration`, one per page load) and run one attach per page: a
+ *    second post-auth callback for the page an attach is already running on returns, and the
+ *    running attach emits `ready` itself. Two at once exposed every bridge function twice;
+ *  - record the attach in `attachDiagnostics`: the step it reached (load_utils, wait_helpers,
+ *    client_info, attach_listeners, attached), timing, the page's build and, for a failed step, the
+ *    error's name and message. The library swallows that error inside the exposed-function binding,
+ *    so this record is the only diagnosis the adapter can report. The error is rethrown unchanged.
  *
  * The source transform is deliberately exact and self-disabling: an unknown shape fails the build
  * instead of silently shipping without the fix, matching the sibling patchers. The file is written
- * once, after the whole group resolves.
+ * once, after the whole group resolves. A tree the previous release patched (its three marker edits,
+ * LEGACY_EDITS) is first returned to the pristine text those edits replaced, then patched as one.
  */
 'use strict';
 
@@ -45,28 +53,126 @@ const FLAG_INIT_REPLACE = `        this.currentIndexHtml = null;
         // trustworthy before that, even when the page itself reports CONNECTED.
         this.eventsAttached = false;`;
 
+const INJECT_GENERATION_FIND = `    async inject() {
+        // Cancel any previous inject still running`;
+
+const INJECT_GENERATION_REPLACE = `    async inject() {
+        // One per page load: the attach below runs once per generation.
+        this.injectGeneration = (this.injectGeneration || 0) + 1;
+        // Cancel any previous inject still running`;
+
+const PAGE_RESET_FIND = `                    if (!injected) {`;
+
+const PAGE_RESET_REPLACE = `                    if (!injected) {
+                        // One attach per page: a second post-auth callback for this page would expose every bridge
+                        // function twice. It leaves the page alone, marker included: the attach it found running
+                        // emits \`ready\` itself when it resolves, and one that resolved already has.
+                        const attachGeneration = this.injectGeneration;
+                        if (this.attachClaimed === attachGeneration) return;
+                        this.attachClaimed = attachGeneration;
+                        // A page without the helpers walks the pipeline from the start: what the previous page
+                        // attached says nothing about this one. True again only once this attach resolves.
+                        this.eventsAttached = false;
+                        // The binding swallows a failed step, so this record is the only evidence of which one failed.
+                        const diagnostics = {
+                            generation: attachGeneration,
+                            webVersion: version,
+                            stage: 'load_utils',
+                            startedAt: Date.now(),
+                            finishedAt: null,
+                            error: null,
+                        };
+                        this.attachDiagnostics = diagnostics;
+                        try {`;
+
+const STAGE_WAIT_FIND = `                        await this.pupPage
+                            .waitForFunction(
+                                'typeof window.WWebJS !== "undefined"',`;
+
+const STAGE_WAIT_REPLACE = `                        diagnostics.stage = 'wait_helpers';
+${STAGE_WAIT_FIND}`;
+
+const STAGE_INFO_FIND = `                        this.info = new ClientInfo(`;
+
+const STAGE_INFO_REPLACE = `                        diagnostics.stage = 'client_info';
+${STAGE_INFO_FIND}`;
+
+const STAGE_ATTACH_FIND = `                        this.interface = new InterfaceController(this);`;
+
+const STAGE_ATTACH_REPLACE = `${STAGE_ATTACH_FIND}
+                        diagnostics.stage = 'attach_listeners';`;
+
 const ATTACH_MARK_FIND = `                        await this.attachEventListeners();
                     }`;
 
 const ATTACH_MARK_REPLACE = `                        await this.attachEventListeners();
                         this.eventsAttached = true;
+                        diagnostics.stage = 'attached';
+                        diagnostics.finishedAt = Date.now();
+                        } catch (err) {
+                            diagnostics.finishedAt = Date.now();
+                            diagnostics.error = {
+                                name: err instanceof Error ? err.name : typeof err,
+                                message: String(err instanceof Error ? err.message : err).slice(0, 300),
+                            };
+                            // A failed attach leaves the page to whatever runs next on it.
+                            if (this.attachClaimed === attachGeneration) this.attachClaimed = null;
+                            throw err;
+                        }
                     }`;
 
-const PAGE_RESET_FIND = `                    if (!injected) {`;
-
-const PAGE_RESET_REPLACE = `                    if (!injected) {
-                        // A page without the helpers walks the pipeline from the start: what the previous page
-                        // attached says nothing about this one. True again only once this attach resolves.
-                        this.eventsAttached = false;`;
-
+// In file order. Each replacement contains its own find, which isApplied and the apply loop rely on.
 const EDITS = [
   { find: FLAG_INIT_FIND, replace: FLAG_INIT_REPLACE },
-  { find: ATTACH_MARK_FIND, replace: ATTACH_MARK_REPLACE },
+  { find: INJECT_GENERATION_FIND, replace: INJECT_GENERATION_REPLACE },
   { find: PAGE_RESET_FIND, replace: PAGE_RESET_REPLACE },
+  { find: STAGE_WAIT_FIND, replace: STAGE_WAIT_REPLACE },
+  { find: STAGE_INFO_FIND, replace: STAGE_INFO_REPLACE },
+  { find: STAGE_ATTACH_FIND, replace: STAGE_ATTACH_REPLACE },
+  { find: ATTACH_MARK_FIND, replace: ATTACH_MARK_REPLACE },
+];
+
+// What the previous release of this patcher wrote: the three marker edits alone.
+const LEGACY_EDITS = [
+  { find: FLAG_INIT_FIND, replace: FLAG_INIT_REPLACE },
+  {
+    find: ATTACH_MARK_FIND,
+    replace: `                        await this.attachEventListeners();
+                        this.eventsAttached = true;
+                    }`,
+  },
+  {
+    find: PAGE_RESET_FIND,
+    replace: `                    if (!injected) {
+                        // A page without the helpers walks the pipeline from the start: what the previous page
+                        // attached says nothing about this one. True again only once this attach resolves.
+                        this.eventsAttached = false;`,
+  },
 ];
 
 function occurrences(source, needle) {
   return source.split(needle).length - 1;
+}
+
+/** Every edit of the group applied exactly once, with no unpatched find left beside it. */
+function carries(source, edits) {
+  return edits.every(
+    edit =>
+      occurrences(source, edit.replace) === 1 && occurrences(source.split(edit.replace).join(''), edit.find) === 0,
+  );
+}
+
+/**
+ * A tree the previous release patched, returned to the pristine text its edits replaced; any other tree as it is.
+ * The current form also carries the legacy flag-init and reset text, but never the legacy attach mark, whose closing
+ * brace follows the flag directly, so it is not mistaken for the legacy one.
+ */
+function withoutLegacyEdits(source) {
+  if (!carries(source, LEGACY_EDITS) || carries(source, EDITS)) return { source, upgraded: false };
+  return {
+    source: LEGACY_EDITS.reduce((text, edit) => text.replace(edit.replace, edit.find), source),
+    upgraded: true,
+  };
 }
 
 /**
@@ -77,12 +183,7 @@ function occurrences(source, needle) {
  */
 function isApplied(wwjsDir = DEFAULT_WWJS) {
   try {
-    const source = fs.readFileSync(path.join(wwjsDir, CLIENT_PATH), 'utf8');
-    return EDITS.every(
-      edit =>
-        occurrences(source, edit.replace) === 1 &&
-        occurrences(source.split(edit.replace).join(''), edit.find) === 0,
-    );
+    return carries(fs.readFileSync(path.join(wwjsDir, CLIENT_PATH), 'utf8'), EDITS);
   } catch {
     return true;
   }
@@ -94,7 +195,8 @@ function applyReadySyncPatch(wwjsDir = DEFAULT_WWJS) {
     throw new Error(`whatsapp-web.js Client.js not found at ${clientFile}`);
   }
 
-  let source = fs.readFileSync(clientFile, 'utf8');
+  const { source: start, upgraded } = withoutLegacyEdits(fs.readFileSync(clientFile, 'utf8'));
+  let source = start;
   const replaces = EDITS.map(edit => occurrences(source, edit.replace));
   // Each replacement CONTAINS its find (the edits append lines), so a find counted on the raw
   // source would still be 1 after patching. Count finds with the replacements removed, so a
@@ -110,7 +212,12 @@ function applyReadySyncPatch(wwjsDir = DEFAULT_WWJS) {
       source = source.replace(edit.find, edit.replace);
     }
     writeFileAtomic(clientFile, source);
-    return { skipped: false, note: 'readiness marker applied' };
+    return {
+      skipped: false,
+      note: upgraded
+        ? 'readiness marker upgraded with attach diagnostics and the one-attach-per-page guard'
+        : 'readiness marker applied',
+    };
   }
   throw new Error(
     `unsupported Client.js shape (unpatched: ${finds.join(',')}, patched: ${replaces.join(',')}); ` +
@@ -139,6 +246,7 @@ module.exports = {
   applyReadySyncPatch,
   isApplied,
   EDITS,
+  LEGACY_EDITS,
   FLAG_INIT_FIND,
   FLAG_INIT_REPLACE,
   ATTACH_MARK_FIND,
